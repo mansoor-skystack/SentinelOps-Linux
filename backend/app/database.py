@@ -56,6 +56,12 @@ class IncidentRecord(Base):
     correlation_id = Column(Integer, index=True)
     created_at = Column(DateTime, default=datetime.utcnow, index=True)
 
+class AgentHost(Base):
+    __tablename__ = "agent_hosts"
+    hostname = Column(String(120), primary_key=True)
+    agent_version = Column(String(32), nullable=False)
+    last_seen = Column(DateTime, nullable=False, default=datetime.utcnow, index=True)
+
 class RemediationAuditLog(Base):
     __tablename__ = "remediation_audit_logs"
     id = Column(Integer, primary_key=True, index=True)

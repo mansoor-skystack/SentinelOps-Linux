@@ -36,6 +36,31 @@ SANITIZER_SAMPLES = (
     },
     {"raw": "ERROR peer 203.0.113.8 disconnected", "forbidden": ["203.0.113.8"]},
     {"raw": "ERROR bind 0.0.0.0:80; upstream 127.0.0.1:8000", "preserve": ["0.0.0.0", "127.0.0.1"]},
+    {
+        "raw": 'ERROR {"password": "synthetic value with spaces", "service": "api"}',
+        "forbidden": ["synthetic value with spaces"],
+        "preserve": ['"service": "api"'],
+    },
+    {
+        "raw": "ERROR x-api-key=synthetic-key endpoint=/health",
+        "forbidden": ["synthetic-key"],
+        "preserve": ["endpoint=/health"],
+    },
+    {
+        "raw": "ERROR Authorization: Basic YWJjL2RlZg== endpoint=/health",
+        "forbidden": ["YWJjL2RlZg=="],
+        "preserve": ["endpoint=/health"],
+    },
+    {
+        "raw": "ERROR Authorization: Bearer abc+/def== endpoint=/health",
+        "forbidden": ["abc+/def=="],
+        "preserve": ["endpoint=/health"],
+    },
+    {
+        "raw": "ERROR request?token=synthetic-query-token&mode=read",
+        "forbidden": ["synthetic-query-token"],
+        "preserve": ["mode=read"],
+    },
 )
 
 
@@ -48,6 +73,9 @@ def reciprocal_rank(retrieved_sources, expected_sources):
 
 
 def evaluate_dataset(engine, dataset):
+    if not dataset:
+        raise ValueError("Benchmark dataset must contain at least one query.")
+
     vector_rr, bm25_rr, hybrid_rr, latencies_ms = [], [], [], []
     for item in dataset:
         query = item["query"]
@@ -72,6 +100,59 @@ def evaluate_dataset(engine, dataset):
     }
 
 
+def ranking_metrics(reciprocal_ranks):
+    values = np.asarray(reciprocal_ranks, dtype=float)
+    if values.size == 0:
+        raise ValueError("Cannot report retrieval metrics for an empty result set.")
+    return {
+        "hit_at_3": float(np.mean(values > 0) * 100.0),
+        "mrr": float(np.mean(values)),
+    }
+
+
+def compare_hybrid_rankings(development):
+    hybrid = np.asarray(development["hybrid_rr"], dtype=float)
+    baselines = (
+        ("TF-IDF", np.asarray(development["vector_rr"], dtype=float)),
+        ("BM25", np.asarray(development["bm25_rr"], dtype=float)),
+    )
+    comparisons = []
+
+    for name, baseline in baselines:
+        if hybrid.shape != baseline.shape or hybrid.size == 0:
+            raise ValueError("Hybrid and baseline rankings must be non-empty and aligned.")
+        if np.all(hybrid == baseline):
+            statistic, p_value = 0.0, 1.0
+        else:
+            result = stats.wilcoxon(
+                hybrid,
+                baseline,
+                alternative="greater",
+                method="auto",
+            )
+            statistic, p_value = float(result.statistic), float(result.pvalue)
+        comparisons.append({
+            "baseline": name,
+            "statistic": statistic,
+            "p_value": p_value,
+        })
+
+    ordered = sorted(
+        range(len(comparisons)),
+        key=lambda index: comparisons[index]["p_value"],
+    )
+    adjusted_p_value = 0.0
+    for rank, index in enumerate(ordered):
+        adjusted_p_value = max(
+            adjusted_p_value,
+            (len(comparisons) - rank) * comparisons[index]["p_value"],
+        )
+        comparisons[index]["holm_p_value"] = min(1.0, adjusted_p_value)
+        comparisons[index]["supports_improvement"] = adjusted_p_value < 0.05
+
+    return comparisons
+
+
 def sanitizer_coverage():
     passed = 0
     for sample in SANITIZER_SAMPLES:
@@ -83,17 +164,17 @@ def sanitizer_coverage():
 
 
 def report_dataset(name, result):
-    hybrid_rr = result["hybrid_rr"]
     latencies = result["latencies_ms"]
-    hit_at_3 = np.mean([rank > 0 for rank in hybrid_rr]) * 100.0
+    print(f"{name:12} N={result['count']:2}")
+    for method, key in (("TF-IDF", "vector_rr"), ("BM25", "bm25_rr"), ("Hybrid", "hybrid_rr")):
+        metrics = ranking_metrics(result[key])
+        print(
+            f"  {method:7} Hit@3={metrics['hit_at_3']:6.2f}% | "
+            f"MRR={metrics['mrr']:.4f}"
+        )
     print(
-        f"{name:12} N={result['count']:2} | "
-        f"Hybrid Hit@3={hit_at_3:6.2f}% | MRR={np.mean(hybrid_rr):.4f} | "
-        f"mean={np.mean(latencies):.2f} ms | p95={np.percentile(latencies, 95):.2f} ms"
-    )
-    print(
-        f"             Vector MRR={np.mean(result['vector_rr']):.4f} | "
-        f"BM25 MRR={np.mean(result['bm25_rr']):.4f}"
+        f"  Hybrid query latency | mean={np.mean(latencies):.2f} ms | "
+        f"p95={np.percentile(latencies, 95):.2f} ms"
     )
 
 
@@ -108,7 +189,7 @@ def main():
         datasets.append((name, evaluate_dataset(engine, dataset)))
 
     development = datasets[0][1]
-    t_stat, p_value = stats.ttest_rel(development["hybrid_rr"], development["vector_rr"])
+    comparisons = compare_hybrid_rankings(development)
     sanitizer_passed, sanitizer_total = sanitizer_coverage()
     print("=" * 84)
     print("SENTINELOPS RETRIEVAL AND SAFETY EVALUATION")
@@ -117,7 +198,16 @@ def main():
     print(f"Index build time           : {build_seconds:.2f} seconds")
     for name, result in datasets:
         report_dataset(name, result)
-    print(f"Development paired t-test  : t={t_stat:.4f}, p={p_value:.4f}")
+    print("Development paired Wilcoxon tests (one-sided; Holm-adjusted):")
+    for comparison in comparisons:
+        conclusion = "yes" if comparison["supports_improvement"] else "no"
+        print(
+            f"  Hybrid vs {comparison['baseline']:6} | "
+            f"W={comparison['statistic']:.4f} | "
+            f"p={comparison['p_value']:.4f} | "
+            f"Holm p={comparison['holm_p_value']:.4f} | "
+            f"improvement at alpha=0.05: {conclusion}"
+        )
     print(
         f"Sanitizer cases passed     : {sanitizer_passed}/{sanitizer_total} "
         "(synthetic secret removal and local-address preservation)"
