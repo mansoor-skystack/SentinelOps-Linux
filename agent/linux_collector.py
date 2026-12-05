@@ -54,6 +54,9 @@ SIMULATED_CRASHES = {
     }
 }
 
+AGENT_VERSION = "1.0.0"
+HEARTBEAT_INTERVAL_SECONDS = 60
+
 def collect_system_metrics():
     hostname = socket.gethostname()
     try:
@@ -332,6 +335,30 @@ def ship_alert(
         raise RuntimeError("Backend returned an invalid JSON response") from None
     print(f"[Success] Incident #{data.get('incident_id')} logged!")
 
+def ship_heartbeat(hostname: str):
+    webhook_endpoint, api_key = _webhook_config()
+    webhook_path = "/api/webhook/ingest"
+    if not webhook_endpoint.endswith(webhook_path):
+        raise RuntimeError("SentinelOps webhook URL has an unexpected path")
+    heartbeat_endpoint = webhook_endpoint[:-len(webhook_path)] + "/api/agent/heartbeat"
+    payload = {"hostname": hostname, "agent_version": AGENT_VERSION}
+    headers = {"X-API-Key": api_key, "Content-Type": "application/json"}
+
+    try:
+        response = requests.post(
+            heartbeat_endpoint,
+            json=payload,
+            headers=headers,
+            timeout=(3, 5),
+        )
+    except requests.RequestException as exc:
+        raise RuntimeError(f"Heartbeat request failed ({type(exc).__name__})") from None
+
+    if not response.ok:
+        raise RuntimeError(f"Backend rejected heartbeat (HTTP {response.status_code})")
+
+    print(f"[SentinelOps Agent] Heartbeat accepted for '{hostname}'.")
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="SentinelOps Linux Diagnostic Log Collector Agent")
     parser.add_argument("--simulate", choices=list(SIMULATED_CRASHES.keys()), help="Simulate a real Linux service crash")
@@ -355,6 +382,7 @@ if __name__ == "__main__":
         threshold_path = _threshold_state_path(cursor_path)
         threshold_state = _load_threshold_state(threshold_path)
         threshold_configuration = _threshold_configuration()
+        next_heartbeat_at = 0.0
         while True:
             logs, next_cursor = collect_journal_batch(cursor)
             hostname, cpu_load, mem_pct, disk_pct = collect_system_metrics()
@@ -403,6 +431,12 @@ if __name__ == "__main__":
                     threshold_state = next_threshold_state
                 except OSError as exc:
                     print(f"[Warn] Could not save threshold state: {exc}")
+            if time.monotonic() >= next_heartbeat_at:
+                try:
+                    ship_heartbeat(hostname)
+                except RuntimeError as exc:
+                    print(f"[Warn] Agent heartbeat failed: {exc}")
+                next_heartbeat_at = time.monotonic() + HEARTBEAT_INTERVAL_SECONDS
             time.sleep(args.interval)
     else:
         logs = collect_live_journal_errors()

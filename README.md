@@ -31,7 +31,7 @@ The curated incident runbooks in `backend/data/runbooks/` are indexed separately
    python scripts/evaluate_system.py
    uvicorn backend.app.main:app --host 0.0.0.0 --port 8000
    ```
-   The evaluation reports development and held-out Hit@3/MRR, index-build duration, p95 retrieval latency, and synthetic sanitizer cases separately.
+   The evaluation reports per-method Hit@3/MRR for TF-IDF, BM25, and hybrid retrieval on development and held-out queries, index-build duration, hybrid p95 latency, paired one-sided Wilcoxon tests on development reciprocal ranks (Holm-adjusted across both baselines), and synthetic sanitizer cases.
    The VS Code workspace is configured to use and activate this project-local virtual environment. If `python` is not recognized before creating it on Windows, run the installed interpreter by its full path (for example, `& "$env:LOCALAPPDATA\Programs\Python\Python312\python.exe" -m venv venv`; adjust the version/path to match your installation). Once the environment exists, open a new VS Code terminal or activate it with `.\venv\Scripts\Activate.ps1`.
 4. Open `http://localhost:8000` in your browser, or press **`F5`** in VS Code to launch with the preconfigured debugger profiles in `.vscode/launch.json`.
 
@@ -147,7 +147,7 @@ Run these steps on each Linux host you want to monitor. The collector sends tele
    sudo systemctl status sentinelops-agent --no-pager
    sudo journalctl -u sentinelops-agent -n 50 --no-pager
    ```
-   The service polls `journalctl` for new error-level entries every 30 seconds and stores its journal cursor under `/var/lib/sentinelops`, so already-delivered entries are not resent on every poll. It may be running correctly without creating an incident if the host has no new errors. Real alerts appear in the dashboard with source `systemd-agent`.
+   The service polls `journalctl` for new error-level entries every 30 seconds and stores its journal cursor under `/var/lib/sentinelops`, so already-delivered entries are not resent on every poll. It sends an authenticated host heartbeat every 60 seconds; the dashboard marks a host stale after three minutes without one. A heartbeat does not create an incident. The service may be running correctly without creating an incident if the host has no new errors. Real alerts appear in the dashboard with source `systemd-agent`.
 
 ## Push to GitHub (`SentinelOps-Linux`)
 ```bash

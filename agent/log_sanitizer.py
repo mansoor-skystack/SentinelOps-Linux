@@ -17,11 +17,14 @@ class LogSanitizer:
             "[REDACTED_IP]",
         ),
         ("AWS_ACCESS_KEY", re.compile(r"\bAKIA[0-9A-Z]{16}\b"), "[REDACTED_AWS_KEY]"),
-        ("BEARER_TOKEN", re.compile(r"(?i)Bearer\s+[a-zA-Z0-9_\-\.=]+"), "Bearer [REDACTED_TOKEN]"),
+        ("BASIC_AUTH", re.compile(r"(?i)(\bAuthorization\s*:\s*Basic\s+)[a-zA-Z0-9_~+/=-]+"), r"\1[REDACTED_TOKEN]"),
+        ("BEARER_TOKEN", re.compile(r"(?i)\bBearer\s+[a-zA-Z0-9_~+/.-]+=*"), "Bearer [REDACTED_TOKEN]"),
         (
             "SECRET_ASSIGNMENT",
-            re.compile(r"(?i)(password|passwd|secret|api_key|token)\s*[:=]\s*['\"]?[^\s'\"]+['\"]?"),
-            r"\1=[REDACTED_SECRET]",
+            re.compile(
+                r"""(?i)(["']?\b(?:password|passwd|passphrase|secret|client[_-]?secret|x-api-key|api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|token|private[_-]?key|aws_secret_access_key)\b["']?\s*[:=]\s*)(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s,;}&\]]+)"""
+            ),
+            r'\1"[REDACTED_SECRET]"',
         ),
         (
             "SSH_PRIVATE_KEY",

@@ -3,11 +3,17 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>SentinelOps | Enterprise AIOps & Linux Copilot</title>
+  <title>SentinelOps | Enterprise AIOps & Linux Operations</title>
   <script src="https://cdn.jsdelivr.net/npm/@tailwindcss/browser@4.1.11" integrity="sha384-A1XhMANHciQ8ED89Ap5K0zOdmQKiEeXSjaN0sakNxIzq9Z2YfXV/BwHp7oP3z5ip" crossorigin="anonymous"></script>
   <script src="https://unpkg.com/react@18.3.1/umd/react.production.min.js" integrity="sha384-DGyLxAyjq0f9SPpVevD6IgztCFlnMF6oW/XQGmfe+IsZ8TqEiDrcHkMLKI6fiB/Z" crossorigin="anonymous"></script>
   <script src="https://unpkg.com/react-dom@18.3.1/umd/react-dom.production.min.js" integrity="sha384-gTGxhz21lVGYNMcdJOyq01Edg0jhn/c22nsx0kyqP0TxaV5WVdsSH1fSDUf5YJj1" crossorigin="anonymous"></script>
   <script src="https://unpkg.com/@babel/standalone@7.26.10/babel.min.js" integrity="sha384-BcI7nduYchENm39cFMEVJXHEE7fwHONANyn/pY2YTa+BNtrWF2bKBZeI0wqVithi" crossorigin="anonymous"></script>
+  <style>
+    :focus-visible {
+      outline: 2px solid #67e8f9;
+      outline-offset: 3px;
+    }
+  </style>
 </head>
 <body class="bg-[#080b12] text-slate-100 min-h-screen font-sans antialiased selection:bg-blue-500 selection:text-white">
   <div id="root"></div>
@@ -43,6 +49,8 @@
       const [stack, setStack] = useState("All");
       const [result, setResult] = useState(null);
       const [incidents, setIncidents] = useState([]);
+      const [agents, setAgents] = useState([]);
+      const [agentsLoading, setAgentsLoading] = useState(false);
       const [loading, setLoading] = useState(false);
       const [runbookFile, setRunbookFile] = useState(null);
       const [runbookMessage, setRunbookMessage] = useState("");
@@ -58,6 +66,8 @@
       const [logCopied, setLogCopied] = useState(false);
       const [errorMsg, setErrorMsg] = useState(null);
       const [filterTag, setFilterTag] = useState("All");
+      const [searchQuery, setSearchQuery] = useState("");
+      const [statusFilter, setStatusFilter] = useState("All");
       const [activeTab, setActiveTab] = useState("alerts");
       const [authState, setAuthState] = useState({ checking: true, configured: true, authenticated: false });
       const [loginPassword, setLoginPassword] = useState("");
@@ -77,6 +87,25 @@
           setIncidents(await res.json());
         } catch (error) {
           setErrorMsg(error.message);
+        }
+      };
+
+      const fetchAgents = async () => {
+        setAgentsLoading(true);
+        try {
+          const res = await fetch("/api/agents", { credentials: "same-origin" });
+          if (res.status === 401) {
+            setLoginError("Admin session expired. Sign in again.");
+            setAuthState((current) => ({ ...current, authenticated: false }));
+            setAgents([]);
+            return;
+          }
+          if (!res.ok) throw new Error(`Unable to load agent health (HTTP ${res.status})`);
+          setAgents(await res.json());
+        } catch (error) {
+          setErrorMsg(error.message);
+        } finally {
+          setAgentsLoading(false);
         }
       };
 
@@ -126,11 +155,19 @@
       useEffect(() => {
         if (!authState.authenticated) {
           setIncidents([]);
+          setAgents([]);
           return;
         }
         const sourceType = activeTab === "vm-logs" ? "systemd-agent" : null;
         fetchIncidents(sourceType);
         const timer = setInterval(() => fetchIncidents(sourceType), 10000);
+        return () => clearInterval(timer);
+      }, [authState.authenticated, activeTab]);
+
+      useEffect(() => {
+        if (!authState.authenticated || activeTab !== "agents") return;
+        fetchAgents();
+        const timer = setInterval(fetchAgents, 30000);
         return () => clearInterval(timer);
       }, [authState.authenticated, activeTab]);
 
@@ -162,6 +199,7 @@
         } finally {
           setAuthState({ checking: false, configured: true, authenticated: false });
           setIncidents([]);
+          setAgents([]);
           setResult(null);
         }
       };
@@ -336,10 +374,30 @@
         }
       };
 
-      const filteredIncidents = incidents.filter(inc => filterTag === "All" || inc.stack_tag === filterTag);
-      const visibleIncidents = activeTab === "vm-logs"
+      const sourceFilteredIncidents = activeTab === "vm-logs"
         ? incidents.filter((incident) => incident.source_type === "systemd-agent")
-        : filteredIncidents;
+        : incidents;
+      const normalizedQuery = searchQuery.trim().toLowerCase();
+      const visibleIncidents = sourceFilteredIncidents.filter((incident) => {
+        const matchesStack = activeTab !== "alerts" || filterTag === "All" || incident.stack_tag === filterTag;
+        const matchesStatus = statusFilter === "All" || (incident.status || "PENDING") === statusFilter;
+        const searchableText = [
+          incident.id,
+          incident.hostname,
+          incident.stack_tag,
+          incident.source_type,
+          incident.status,
+          incident.risk_level,
+          incident.root_cause,
+          incident.sanitized_log,
+        ].join(" ").toLowerCase();
+        return matchesStack && matchesStatus && (!normalizedQuery || searchableText.includes(normalizedQuery));
+      });
+      const hasActiveIncidentFilters = Boolean(
+        normalizedQuery || statusFilter !== "All" || (activeTab === "alerts" && filterTag !== "All")
+      );
+      const onlineAgentCount = agents.filter((agent) => agent.status === "online").length;
+      const staleAgentCount = agents.length - onlineAgentCount;
       const selectedIncident = incidents.find((incident) => incident.id === selectedIncidentId);
       const renderIncidentStatus = (inc) => (
         <select
@@ -455,6 +513,13 @@
                 </button>
                 <button
                   type="button"
+                  onClick={() => setActiveTab("agents")}
+                  className={`rounded-lg border px-3 py-2.5 text-left text-xs font-medium transition ${activeTab === "agents" ? "border-blue-400/20 bg-blue-600/30 text-blue-100" : "border-transparent text-slate-400 hover:bg-slate-800 hover:text-slate-200"}`}
+                >
+                  ◉ &nbsp; Agent Health
+                </button>
+                <button
+                  type="button"
                   onClick={() => setActiveTab("runbooks")}
                   className={`rounded-lg border px-3 py-2.5 text-left text-xs font-medium transition ${activeTab === "runbooks" ? "border-blue-400/20 bg-blue-600/30 text-blue-100" : "border-transparent text-slate-400 hover:bg-slate-800 hover:text-slate-200"}`}
                 >
@@ -474,7 +539,9 @@
                         ? "Manual Log Diagnosis"
                         : activeTab === "vm-logs"
                           ? "VM Agent Logs"
-                          : "Runbook Management"}
+                          : activeTab === "agents"
+                            ? "Agent Health"
+                            : "Runbook Management"}
                   </h1>
                   <p className="mt-1 text-xs text-slate-400">
                     {activeTab === "alerts"
@@ -483,7 +550,9 @@
                         ? "Paste a log or select a sample to run a manual diagnosis"
                         : activeTab === "vm-logs"
                           ? "Automatically received incidents from connected Linux VM collectors"
-                          : "Upload Markdown runbooks to the diagnosis knowledge base"}
+                          : activeTab === "agents"
+                            ? "Connection and software-version status for registered Linux collectors"
+                            : "Upload Markdown runbooks to the diagnosis knowledge base"}
                   </p>
                 </div>
                 <div className="flex items-center gap-2">
@@ -525,17 +594,17 @@
                   </div>
                 </div>
                 <div className="rounded-2xl border border-slate-800 bg-[#0d1420] p-4 shadow-lg">
-                  <div className="flex items-center whitespace-nowrap text-[11px] text-slate-400"><span>ϟ &nbsp; Safe Diagnoses</span></div>
+                  <div className="flex items-center whitespace-nowrap text-[11px] text-slate-400"><span>◷ &nbsp; Pending Review</span></div>
                   <div className="mt-3 rounded-xl border border-slate-800 bg-gradient-to-r from-blue-500/20 to-transparent px-2.5 py-2">
-                    <div className="text-2xl font-light text-slate-100">{incidents.filter(inc => inc.risk_level !== "HIGH_RISK").length.toString().padStart(2, "0")}</div>
-                    <div className="mt-1 flex items-center gap-1.5 whitespace-nowrap text-[9px] text-slate-400"><span className="rounded-full bg-emerald-950 px-1.5 py-0.5 text-emerald-400">Safe</span>Guardrail passed</div>
+                    <div className="text-2xl font-light text-slate-100">{incidents.filter((incident) => (incident.status || "PENDING") === "PENDING").length.toString().padStart(2, "0")}</div>
+                    <div className="mt-1 flex items-center gap-1.5 whitespace-nowrap text-[9px] text-slate-400"><span className="rounded-full bg-amber-950 px-1.5 py-0.5 text-amber-300">Pending</span>Awaiting resolution</div>
                   </div>
                 </div>
                 <div className="rounded-2xl border border-slate-800 bg-[#0d1420] p-4 shadow-lg">
-                  <div className="flex items-center whitespace-nowrap text-[11px] text-slate-400"><span>↗ &nbsp; Reports Ready</span></div>
+                  <div className="flex items-center whitespace-nowrap text-[11px] text-slate-400"><span>✓ &nbsp; Completed</span></div>
                   <div className="mt-3 rounded-xl border border-slate-800 bg-gradient-to-r from-blue-500/20 to-transparent px-2.5 py-2">
-                    <div className="text-2xl font-light text-slate-100">{incidents.length.toString().padStart(2, "0")}</div>
-                    <div className="mt-1 flex items-center gap-1.5 whitespace-nowrap text-[9px] text-slate-400"><span className="rounded-full bg-blue-950 px-1.5 py-0.5 text-blue-300">Ready</span>Exportable reports</div>
+                    <div className="text-2xl font-light text-slate-100">{incidents.filter((incident) => incident.status === "COMPLETED").length.toString().padStart(2, "0")}</div>
+                    <div className="mt-1 flex items-center gap-1.5 whitespace-nowrap text-[9px] text-slate-400"><span className="rounded-full bg-emerald-950 px-1.5 py-0.5 text-emerald-300">Done</span>Marked completed</div>
                   </div>
                 </div>
               </section>
@@ -729,6 +798,71 @@
             </section>
           )}
 
+          {activeTab === "agents" && (
+            <section aria-label="Agent health" className="space-y-4 rounded-2xl border border-slate-800 bg-[#0d1420] p-5 shadow-xl">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div>
+                  <h2 className="text-sm font-semibold text-slate-200">Registered Linux collectors</h2>
+                  <p className="mt-1 text-xs text-slate-400">Agents send a heartbeat every minute; a host is marked stale after three minutes without one.</p>
+                </div>
+                <button
+                  type="button"
+                  onClick={fetchAgents}
+                  disabled={agentsLoading}
+                  className="rounded-xl bg-blue-600 px-4 py-2 text-xs font-medium text-white transition hover:bg-blue-500 disabled:opacity-50"
+                >
+                  {agentsLoading ? "Refreshing..." : "Refresh agents"}
+                </button>
+              </div>
+              <div className="grid gap-3 sm:grid-cols-2">
+                <div className="rounded-xl border border-emerald-900/70 bg-emerald-950/20 p-4">
+                  <p className="text-xs text-emerald-300">Online</p>
+                  <p className="mt-1 text-2xl font-semibold text-slate-100">{onlineAgentCount}</p>
+                </div>
+                <div className="rounded-xl border border-amber-900/70 bg-amber-950/20 p-4">
+                  <p className="text-xs text-amber-300">Stale</p>
+                  <p className="mt-1 text-2xl font-semibold text-slate-100">{staleAgentCount}</p>
+                </div>
+              </div>
+              {agentsLoading && agents.length === 0 ? (
+                <p className="rounded-xl border border-slate-800 bg-[#0a111c] p-6 text-center text-xs text-slate-400">
+                  Loading agent status...
+                </p>
+              ) : agents.length === 0 ? (
+                <p className="rounded-xl border border-slate-800 bg-[#0a111c] p-6 text-center text-xs text-slate-400">
+                  No agents have checked in yet. Start the collector service on a Linux host to register it here.
+                </p>
+              ) : (
+                <div className="grid gap-3 md:grid-cols-2">
+                  {agents.map((agent) => (
+                    <article key={agent.hostname} className="rounded-xl border border-slate-800 bg-[#0a111c] p-4">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <h3 className="break-all text-sm font-semibold text-slate-100">{agent.hostname}</h3>
+                        <span className={`rounded-full px-2.5 py-1 text-[10px] font-semibold ${
+                          agent.status === "online"
+                            ? "bg-emerald-950 text-emerald-300"
+                            : "bg-amber-950 text-amber-300"
+                        }`}>
+                          {agent.status === "online" ? "Online" : "Stale"}
+                        </span>
+                      </div>
+                      <dl className="mt-3 grid grid-cols-2 gap-3 text-xs">
+                        <div>
+                          <dt className="text-slate-500">Agent version</dt>
+                          <dd className="mt-1 text-slate-200">{agent.agent_version}</dd>
+                        </div>
+                        <div>
+                          <dt className="text-slate-500">Last heartbeat</dt>
+                          <dd className="mt-1 break-words text-slate-200">{new Date(agent.last_seen).toLocaleString()}</dd>
+                        </div>
+                      </dl>
+                    </article>
+                  ))}
+                </div>
+              )}
+            </section>
+          )}
+
           {/* Bottom Persistent Incident Feed */}
           {(activeTab === "alerts" || activeTab === "vm-logs") && (
           <div id="incident-feed" className="space-y-4 rounded-2xl border border-slate-800 bg-[#0d1420] p-5 shadow-xl">
@@ -743,7 +877,16 @@
                     : "Recent telemetry, safety findings, and AI-generated incident reports."}
                 </p>
               </div>
-              <div className="flex items-center gap-3">
+              <div className="flex w-full flex-col gap-2 sm:w-auto sm:flex-row sm:items-center">
+                <label htmlFor="incident-search" className="sr-only">Search incidents</label>
+                <input
+                  id="incident-search"
+                  type="search"
+                  value={searchQuery}
+                  onChange={(event) => setSearchQuery(event.target.value)}
+                  placeholder="Search incidents..."
+                  className="w-full rounded-xl border border-slate-700 bg-[#111824] px-3 py-2 text-xs text-slate-100 placeholder:text-slate-500 sm:w-56"
+                />
                 {activeTab === "alerts" && (
                 <select
                   value={filterTag}
@@ -758,11 +901,39 @@
                   <option value="Database">Database</option>
                 </select>
                 )}
-                <button onClick={fetchIncidents} className="rounded-full bg-blue-600 px-4 py-2 text-xs font-medium text-white transition hover:bg-blue-500">
+                <label htmlFor="incident-status-filter" className="sr-only">Filter incidents by status</label>
+                <select
+                  id="incident-status-filter"
+                  value={statusFilter}
+                  onChange={(event) => setStatusFilter(event.target.value)}
+                  className="rounded-xl border border-slate-700 bg-[#111824] px-3 py-2 text-xs text-slate-300"
+                >
+                  <option value="All">All statuses</option>
+                  <option value="PENDING">Pending</option>
+                  <option value="COMPLETED">Completed</option>
+                </select>
+                {hasActiveIncidentFilters && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSearchQuery("");
+                      setStatusFilter("All");
+                      setFilterTag("All");
+                    }}
+                    className="rounded-xl border border-slate-700 px-3 py-2 text-xs text-slate-300 transition hover:bg-slate-800"
+                  >
+                    Clear filters
+                  </button>
+                )}
+                <button type="button" onClick={() => fetchIncidents(activeTab === "vm-logs" ? "systemd-agent" : null)} className="rounded-xl bg-blue-600 px-4 py-2 text-xs font-medium text-white transition hover:bg-blue-500">
                   🔄 Refresh Feed
                 </button>
               </div>
             </div>
+
+            <p className="text-xs text-slate-400" role="status" aria-live="polite" aria-atomic="true">
+              Showing {visibleIncidents.length} of {sourceFilteredIncidents.length} incidents
+            </p>
 
             <div className="space-y-3 xl:hidden">
               {visibleIncidents.map((inc) => (
@@ -807,7 +978,9 @@
               ))}
               {visibleIncidents.length === 0 && (
                 <div className="rounded-xl border border-slate-800/80 bg-[#0a111c] py-8 text-center text-xs font-medium text-slate-500">
-                  {activeTab === "vm-logs"
+                  {hasActiveIncidentFilters
+                    ? "No incidents match these filters. Try changing your search or clearing the filters."
+                    : activeTab === "vm-logs"
                     ? "No VM agent incidents received yet. Check that the Linux collector is connected and running."
                     : "No incident records found for this filter. Diagnose a log or connect a VM agent."}
                 </div>
@@ -863,7 +1036,9 @@
                   {visibleIncidents.length === 0 && (
                     <tr>
                       <td colSpan="8" className="py-8 text-center font-medium text-slate-500">
-                        {activeTab === "vm-logs"
+                        {hasActiveIncidentFilters
+                          ? "No incidents match these filters. Try changing your search or clearing the filters."
+                          : activeTab === "vm-logs"
                           ? "No VM agent incidents received yet. Check that the Linux collector is connected and running."
                           : "No incident records found for this filter. Diagnose a log or connect a VM agent."}
                       </td>
@@ -875,10 +1050,10 @@
             <div className="flex items-center justify-between text-[10px] text-slate-500">
               <span>
                 {activeTab === "vm-logs"
-                  ? `Showing ${visibleIncidents.length} VM agent incidents`
-                  : `Showing ${visibleIncidents.length} of ${incidents.length} alerts`}
+                  ? `Showing ${visibleIncidents.length} of ${sourceFilteredIncidents.length} VM agent incidents`
+                  : `Showing ${visibleIncidents.length} of ${sourceFilteredIncidents.length} alerts`}
               </span>
-              <span>Local incident history</span>
+              <span>Refreshes automatically every 10 seconds</span>
             </div>
           </div>
           )}

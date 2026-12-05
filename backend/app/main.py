@@ -19,7 +19,7 @@ from dotenv import load_dotenv
 load_dotenv()
 
 from . import auth
-from .database import init_db, SessionLocal, IncidentRecord, RemediationAuditLog, VisitorLog
+from .database import init_db, SessionLocal, AgentHost, IncidentRecord, RemediationAuditLog, VisitorLog
 from .sanitizer import LogSanitizer
 from .retriever import HybridKnowledgeEngine, RUNBOOKS_DIR
 from .llm import synthesize_diagnosis
@@ -216,6 +216,10 @@ class AgentWebhookPayload(BaseModel):
     disk_used_pct: float = 0.0
     raw_log: str = Field(..., max_length=100_000)
 
+class AgentHeartbeatPayload(BaseModel):
+    hostname: str = Field(..., min_length=1, max_length=120)
+    agent_version: str = Field(..., min_length=1, max_length=32)
+
 class AdminLoginRequest(BaseModel):
     password: str = Field(..., min_length=1, max_length=256)
 
@@ -225,6 +229,8 @@ class IncidentStatusUpdate(BaseModel):
 class RemediationApproval(BaseModel):
     approved: Literal[True]
     diagnostic_run_id: str = Field(..., min_length=16, max_length=64)
+
+AGENT_STALE_AFTER_SECONDS = 180
 
 _CORRELATION_STOP_WORDS = {
     "about", "after", "because", "before", "being", "cause", "could", "error",
@@ -419,16 +425,19 @@ def diagnose_manual(
         background_tasks=background_tasks,
     )
 
+def _require_agent_api_key(x_api_key: Optional[str]) -> None:
+    if not SENTINELOPS_API_KEY:
+        raise HTTPException(status_code=503, detail="Agent webhook authentication is not configured")
+    if not x_api_key or not hmac.compare_digest(x_api_key, SENTINELOPS_API_KEY):
+        raise HTTPException(status_code=401, detail="Unauthorized agent API key")
+
 @app.post("/api/webhook/ingest")
 def ingest_from_linux_agent(
     payload: AgentWebhookPayload,
     background_tasks: BackgroundTasks,
     x_api_key: Optional[str] = Header(None),
 ):
-    if not SENTINELOPS_API_KEY:
-        raise HTTPException(status_code=503, detail="Agent webhook authentication is not configured")
-    if not x_api_key or not hmac.compare_digest(x_api_key, SENTINELOPS_API_KEY):
-        raise HTTPException(status_code=401, detail="Unauthorized agent API key")
+    _require_agent_api_key(x_api_key)
     return process_incident(
         payload.raw_log,
         payload.stack_tag,
@@ -444,6 +453,45 @@ def ingest_from_linux_agent(
             "disk_used_pct": payload.disk_used_pct,
         },
     )
+
+@app.post("/api/agent/heartbeat")
+def receive_agent_heartbeat(
+    payload: AgentHeartbeatPayload,
+    x_api_key: Optional[str] = Header(None),
+):
+    _require_agent_api_key(x_api_key)
+    last_seen = datetime.utcnow()
+    with SessionLocal() as db:
+        agent = db.get(AgentHost, payload.hostname)
+        if agent is None:
+            agent = AgentHost(hostname=payload.hostname)
+        agent.agent_version = payload.agent_version
+        agent.last_seen = last_seen
+        db.add(agent)
+        db.commit()
+
+    return {
+        "hostname": payload.hostname,
+        "agent_version": payload.agent_version,
+        "last_seen": last_seen.isoformat(timespec="seconds") + "Z",
+        "status": "online",
+    }
+
+@app.get("/api/agents")
+def list_agents(_: None = Depends(auth.require_admin)):
+    now = datetime.utcnow()
+    stale_before = now - timedelta(seconds=AGENT_STALE_AFTER_SECONDS)
+    with SessionLocal() as db:
+        agents = db.query(AgentHost).order_by(AgentHost.last_seen.desc()).all()
+        return [
+            {
+                "hostname": agent.hostname,
+                "agent_version": agent.agent_version,
+                "last_seen": agent.last_seen.isoformat(timespec="seconds") + "Z",
+                "status": "online" if agent.last_seen >= stale_before else "stale",
+            }
+            for agent in agents
+        ]
 
 @app.get("/api/incidents")
 def list_recent_incidents(

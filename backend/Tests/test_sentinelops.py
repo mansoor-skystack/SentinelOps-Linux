@@ -30,6 +30,7 @@ from app.remediator import SSHRemediationEngine
 from app.database import (
     _enforce_remote_postgres_tls,
     engine,
+    AgentHost,
     IncidentRecord,
     RemediationAuditLog,
     SessionLocal,
@@ -37,6 +38,7 @@ from app.database import (
 )
 from sqlalchemy.engine import make_url
 from types import SimpleNamespace
+from scripts.evaluate_system import compare_hybrid_rankings, ranking_metrics
 
 COLLECTOR = runpy.run_path(
     str(Path(__file__).resolve().parents[2] / "agent" / "linux_collector.py")
@@ -271,6 +273,63 @@ def test_webhook_fails_closed_without_key(client, monkeypatch):
     assert client.post("/api/webhook/ingest", json=payload, headers={"X-API-Key": "test-agent-secret"}).status_code == 200
 
 
+def test_agent_heartbeat_requires_api_key(client, monkeypatch):
+    payload = {"hostname": "heartbeat-auth-test", "agent_version": "1.0.0"}
+    monkeypatch.setattr(main, "SENTINELOPS_API_KEY", "")
+    assert client.post("/api/agent/heartbeat", json=payload).status_code == 503
+
+    monkeypatch.setattr(main, "SENTINELOPS_API_KEY", "test-agent-secret")
+    assert client.post(
+        "/api/agent/heartbeat",
+        json=payload,
+        headers={"X-API-Key": "wrong"},
+    ).status_code == 401
+
+
+def test_agent_list_requires_admin(client, configure_admin):
+    assert client.get("/api/agents").status_code == 401
+
+
+def test_agent_heartbeat_updates_host_and_reports_stale_hosts(admin_client, monkeypatch):
+    monkeypatch.setattr(main, "SENTINELOPS_API_KEY", "test-agent-secret")
+    with SessionLocal() as db:
+        db.add(
+            AgentHost(
+                hostname="stale-health-test-vm",
+                agent_version="0.9.0",
+                last_seen=datetime.utcnow() - timedelta(minutes=4),
+            )
+        )
+        db.commit()
+
+    response = admin_client.post(
+        "/api/agent/heartbeat",
+        json={"hostname": "stale-health-test-vm", "agent_version": "1.0.0"},
+        headers={"X-API-Key": "test-agent-secret"},
+    )
+    assert response.status_code == 200
+    assert response.json()["status"] == "online"
+
+    hosts = {
+        host["hostname"]: host
+        for host in admin_client.get("/api/agents").json()
+    }
+    assert hosts["stale-health-test-vm"]["status"] == "online"
+    assert hosts["stale-health-test-vm"]["agent_version"] == "1.0.0"
+
+    with SessionLocal() as db:
+        db.add(
+            AgentHost(
+                hostname="offline-health-test-vm",
+                agent_version="0.9.0",
+                last_seen=datetime.utcnow() - timedelta(minutes=4),
+            )
+        )
+        db.commit()
+    hosts = {host["hostname"]: host for host in admin_client.get("/api/agents").json()}
+    assert hosts["offline-health-test-vm"]["status"] == "stale"
+
+
 def test_ssh_remediation_is_disabled_by_default(monkeypatch):
     monkeypatch.setenv("SSH_REMEDIATION_ENABLED", "false")
     report = SSHRemediationEngine.execute_fix("test-host", ["df -h"], "SAFE")
@@ -312,6 +371,33 @@ def test_collector_redacts_before_posting_when_enabled(monkeypatch):
     assert "203.0.113.8" not in sent_log
     assert "127.0.0.1" in sent_log
     assert sent["url"] == "https://sentinelops.example.invalid/api/webhook/ingest"
+
+
+def test_collector_sends_authenticated_agent_heartbeat(monkeypatch):
+    sent = {}
+
+    class FakeResponse:
+        ok = True
+        status_code = 200
+
+    def fake_post(url, **kwargs):
+        sent["url"] = url
+        sent.update(kwargs)
+        return FakeResponse()
+
+    monkeypatch.setenv("SENTINELOPS_URL", "https://sentinelops.example.invalid")
+    monkeypatch.setenv("SENTINELOPS_API_KEY", "synthetic-agent-key")
+    monkeypatch.setattr(COLLECTOR["requests"], "post", fake_post)
+
+    COLLECTOR["ship_heartbeat"]("heartbeat-test-vm")
+
+    assert sent["url"] == "https://sentinelops.example.invalid/api/agent/heartbeat"
+    assert sent["json"] == {
+        "hostname": "heartbeat-test-vm",
+        "agent_version": COLLECTOR["AGENT_VERSION"],
+    }
+    assert sent["headers"]["X-API-Key"] == "synthetic-agent-key"
+
 
 def test_demo_seeder_requires_demo_mode_and_confirmation(monkeypatch):
     seed_demo = runpy.run_path(str(_REPOSITORY_ROOT / "scripts" / "seed_demo.py"))
@@ -515,6 +601,47 @@ def test_pii_and_secret_sanitization():
     assert len(redactions) > 0
 
 
+@pytest.mark.parametrize(
+    ("raw_log", "secret", "preserved_context"),
+    [
+        (
+            'ERROR {"password": "synthetic value with spaces", "service": "api"}',
+            "synthetic value with spaces",
+            '"service": "api"',
+        ),
+        (
+            "ERROR x-api-key=synthetic-key endpoint=/health",
+            "synthetic-key",
+            "endpoint=/health",
+        ),
+        (
+            "ERROR Authorization: Basic YWJjL2RlZg== endpoint=/health",
+            "YWJjL2RlZg==",
+            "endpoint=/health",
+        ),
+        (
+            "ERROR Authorization: Bearer abc+/def== endpoint=/health",
+            "abc+/def==",
+            "endpoint=/health",
+        ),
+        (
+            "ERROR request?token=synthetic-query-token&mode=read",
+            "synthetic-query-token",
+            "mode=read",
+        ),
+    ],
+)
+def test_sanitizer_redacts_common_secret_formats_and_preserves_context(
+    raw_log, secret, preserved_context
+):
+    sanitized, redactions, _ = LogSanitizer.filter_and_sanitize(raw_log)
+
+    assert secret not in sanitized
+    assert "[REDACTED_" in sanitized
+    assert preserved_context in sanitized
+    assert redactions
+
+
 def test_sanitizer_preserves_loopback_and_bind_addresses():
     raw_log = "bind 0.0.0.0:80 failed; upstream 127.0.0.1:8000; peer 192.0.2.10"
     sanitized, redactions, _ = LogSanitizer.filter_and_sanitize(raw_log)
@@ -522,6 +649,25 @@ def test_sanitizer_preserves_loopback_and_bind_addresses():
     assert "127.0.0.1" in sanitized
     assert "192.0.2.10" not in sanitized
     assert redactions["IPV4"] == 1
+
+
+def test_retrieval_metrics_and_paired_comparisons_cover_both_baselines():
+    assert ranking_metrics([1.0, 0.5, 0.0]) == {
+        "hit_at_3": pytest.approx(200 / 3),
+        "mrr": 0.5,
+    }
+
+    comparisons = compare_hybrid_rankings({
+        "hybrid_rr": [1.0, 0.5, 0.0, 1.0],
+        "vector_rr": [0.5, 0.0, 0.0, 0.5],
+        "bm25_rr": [1.0, 0.5, 0.0, 1.0],
+    })
+
+    assert [comparison["baseline"] for comparison in comparisons] == ["TF-IDF", "BM25"]
+    assert comparisons[0]["holm_p_value"] >= comparisons[0]["p_value"]
+    assert comparisons[1]["p_value"] == 1.0
+    assert comparisons[1]["holm_p_value"] == 1.0
+    assert not any(comparison["supports_improvement"] for comparison in comparisons)
 
 
 def test_offline_diagnosis_parses_resolution_commands_without_nginx_default(monkeypatch):
