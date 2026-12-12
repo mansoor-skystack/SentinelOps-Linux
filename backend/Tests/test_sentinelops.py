@@ -19,6 +19,7 @@ if str(_REPOSITORY_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPOSITORY_ROOT))
 
 from fastapi.testclient import TestClient
+from sqlalchemy import inspect
 from app import main
 from app import auth
 from app import llm
@@ -34,7 +35,6 @@ from app.database import (
     IncidentRecord,
     RemediationAuditLog,
     SessionLocal,
-    VisitorLog,
 )
 from sqlalchemy.engine import make_url
 from types import SimpleNamespace
@@ -95,13 +95,7 @@ def test_cors_requires_exact_secure_origins():
         main._parse_cors_origins("*")
 
 
-def test_page_views_only_track_dashboard_requests(client, monkeypatch):
-    recorded = []
-    monkeypatch.setattr(
-        main,
-        "save_visitor_in_background",
-        lambda *args: recorded.append(args),
-    )
+def test_dashboard_requests_do_not_track_visitors(client):
     headers = {
         "x-forwarded-for": "203.0.113.10, 10.0.0.1",
         "user-agent": "SentinelOps test client",
@@ -112,9 +106,8 @@ def test_page_views_only_track_dashboard_requests(client, monkeypatch):
 
     assert home_response.status_code == 200
     assert health_response.status_code == 200
-    assert recorded == [
-        ("203.0.113.10", "SentinelOps test client", "Direct", "Unknown", "/")
-    ]
+    assert client.get("/api/visitors", headers=headers).status_code == 404
+    assert not inspect(engine).has_table("visitor_logs")
 
 
 def test_admin_login_sets_secure_session_cookie_and_logout(client, configure_admin):
@@ -229,33 +222,6 @@ def test_admin_login_rate_limits_failed_attempts_per_ip(client, configure_admin)
         assert client.post("/api/auth/login", json={"password": "wrong"}).status_code == 401
     assert client.post("/api/auth/login", json={"password": "wrong"}).status_code == 429
     auth.clear_failed_logins("testclient")
-
-
-def test_visitor_endpoint_requires_admin_session(client, configure_admin):
-    assert client.get("/api/visitors").status_code == 401
-    client.post("/api/auth/login", json={"password": "test-admin-password-123"})
-    response = client.get("/api/visitors")
-    assert response.status_code == 200
-    client.post("/api/auth/logout")
-
-
-def test_visitor_geolocation_is_reused_from_database(client, monkeypatch):
-    lookups = []
-
-    def lookup(ip_address):
-        lookups.append(ip_address)
-        return "Test City", "Test Region", "Test Country", "Test ISP"
-
-    monkeypatch.setattr(main, "_lookup_visitor_location", lookup)
-    for _ in range(2):
-        main.save_visitor_in_background(
-            "198.51.100.40", "test-agent", "Direct", "en", "/"
-        )
-
-    with SessionLocal() as db:
-        rows = db.query(VisitorLog).filter_by(ip_address="198.51.100.40").all()
-    assert len(rows) == 2
-    assert lookups == ["198.51.100.40"]
 
 
 def test_webhook_fails_closed_without_key(client, monkeypatch):

@@ -75,38 +75,11 @@ class RemediationAuditLog(Base):
     verification_report = Column(Text, nullable=False)
     created_at = Column(DateTime, default=datetime.utcnow, nullable=False, index=True)
 
-class VisitorLog(Base):
-    __tablename__ = "visitor_logs"
-    id = Column(Integer, primary_key=True, index=True)
-    ip_address = Column(String(64), index=True)
-    city = Column(String(100), default="Unknown")
-    region = Column(String(100), default="Unknown")
-    country = Column(String(100), default="Unknown")
-    isp = Column(String(150), default="Unknown")
-    browser_os = Column(String(200), default="Unknown")
-    referrer = Column(String(250), default="Direct")
-    accept_language = Column(String(100), default="Unknown")
-    path = Column(String(150), default="/")
-    visited_at = Column(DateTime, default=datetime.utcnow)
-
 def init_db():
     Base.metadata.create_all(bind=engine)
-    visitor_columns = {
-        column["name"]
-        for column in inspect(engine).get_columns("visitor_logs")
-    }
     incident_columns = {
         column["name"]
         for column in inspect(engine).get_columns("incident_records")
-    }
-    additions = {
-        "city": "VARCHAR(100) DEFAULT 'Unknown'",
-        "region": "VARCHAR(100) DEFAULT 'Unknown'",
-        "country": "VARCHAR(100) DEFAULT 'Unknown'",
-        "isp": "VARCHAR(150) DEFAULT 'Unknown'",
-        "browser_os": "VARCHAR(200) DEFAULT 'Unknown'",
-        "referrer": "VARCHAR(250) DEFAULT 'Direct'",
-        "accept_language": "VARCHAR(100) DEFAULT 'Unknown'",
     }
     incident_additions = {
         "diagnostic_report": "TEXT",
@@ -125,11 +98,6 @@ def init_db():
             if name not in incident_columns:
                 connection.execute(
                     text(f"ALTER TABLE incident_records ADD COLUMN {name} {definition}")
-                )
-        for name, definition in additions.items():
-            if name not in visitor_columns:
-                connection.execute(
-                    text(f"ALTER TABLE visitor_logs ADD COLUMN {name} {definition}")
                 )
         connection.execute(
             text("CREATE INDEX IF NOT EXISTS ix_incident_records_correlation_id ON incident_records (correlation_id)")
