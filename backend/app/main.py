@@ -1,13 +1,11 @@
 import os
 import json
 import hmac
-import ipaddress
 import logging
 import re
 import uuid
 from datetime import datetime, timedelta
 from typing import Dict, Literal, Optional
-import requests
 from urllib.parse import urlsplit
 from fastapi import FastAPI, HTTPException, Header, UploadFile, File, Request, BackgroundTasks, Depends, Query
 from fastapi.middleware.cors import CORSMiddleware
@@ -19,7 +17,7 @@ from dotenv import load_dotenv
 load_dotenv()
 
 from . import auth
-from .database import init_db, SessionLocal, AgentHost, IncidentRecord, RemediationAuditLog, VisitorLog
+from .database import init_db, SessionLocal, AgentHost, IncidentRecord, RemediationAuditLog
 from .sanitizer import LogSanitizer
 from .retriever import HybridKnowledgeEngine, RUNBOOKS_DIR
 from .llm import synthesize_diagnosis
@@ -62,137 +60,6 @@ app.add_middleware(
     allow_methods=["GET", "POST"],
     allow_headers=["Content-Type", "X-API-Key"],
 )
-
-def parse_device_summary(user_agent: str) -> str:
-    lowered_ua = user_agent.lower()
-    if "windows" in lowered_ua:
-        os_name = "Windows"
-    elif "android" in lowered_ua:
-        os_name = "Android"
-    elif "iphone" in lowered_ua or "ipad" in lowered_ua:
-        os_name = "iOS"
-    elif "mac os" in lowered_ua:
-        os_name = "macOS"
-    elif "linux" in lowered_ua:
-        os_name = "Linux"
-    else:
-        os_name = "Unknown OS"
-
-    if "edg/" in lowered_ua:
-        browser = "Edge"
-    elif "chrome/" in lowered_ua:
-        browser = "Chrome"
-    elif "firefox/" in lowered_ua:
-        browser = "Firefox"
-    elif "safari/" in lowered_ua and "chrome/" not in lowered_ua:
-        browser = "Safari"
-    elif "curl" in lowered_ua or "python-requests" in lowered_ua:
-        browser = "CLI / Bot"
-    else:
-        browser = "Unknown Browser"
-
-    return f"{browser} on {os_name} | Raw: {user_agent[:120]}"
-
-def _lookup_visitor_location(ip_address: str) -> tuple[str, str, str, str]:
-    try:
-        address = ipaddress.ip_address(ip_address)
-    except ValueError:
-        logger.warning("Skipping visitor geolocation for an invalid IP address")
-        return "Unknown", "Unknown", "Unknown", "Unknown"
-
-    if not address.is_global:
-        return "Unknown", "Unknown", "Unknown", "Unknown"
-
-    try:
-        response = requests.get(
-            f"https://ipapi.co/{address.compressed}/json/",
-            timeout=3,
-        )
-        response.raise_for_status()
-        geo = response.json()
-        if not isinstance(geo, dict) or geo.get("error"):
-            raise ValueError("Geolocation provider returned an invalid response")
-    except (requests.RequestException, ValueError) as exc:
-        logger.warning("Visitor geolocation lookup failed (%s)", type(exc).__name__)
-        return "Unknown", "Unknown", "Unknown", "Unknown"
-
-    return (
-        str(geo.get("city") or "Unknown")[:100],
-        str(geo.get("region") or "Unknown")[:100],
-        str(geo.get("country_name") or "Unknown")[:100],
-        str(geo.get("org") or "Unknown")[:150],
-    )
-
-def save_visitor_in_background(
-    ip_address: str,
-    user_agent: str,
-    referrer: str,
-    accept_language: str,
-    path: str,
-) -> None:
-    with SessionLocal() as db:
-        cached_location = (
-            db.query(VisitorLog)
-            .filter(
-                VisitorLog.ip_address == ip_address,
-                VisitorLog.country != "Unknown",
-            )
-            .order_by(VisitorLog.visited_at.desc())
-            .first()
-        )
-        if cached_location:
-            city, region, country, isp = (
-                cached_location.city,
-                cached_location.region,
-                cached_location.country,
-                cached_location.isp,
-            )
-        else:
-            city, region, country, isp = _lookup_visitor_location(ip_address)
-        db.add(
-            VisitorLog(
-                ip_address=ip_address[:64],
-                city=city,
-                region=region,
-                country=country,
-                isp=isp,
-                browser_os=parse_device_summary(user_agent)[:200],
-                referrer=referrer[:250],
-                accept_language=accept_language[:100],
-                path=path[:150],
-            )
-        )
-        db.commit()
-
-@app.middleware("http")
-async def capture_passive_visitors(request: Request, call_next):
-    response = await call_next(request)
-
-    if request.method == "GET" and request.url.path == "/":
-        forwarded = request.headers.get("x-forwarded-for", "").split(",", 1)[0].strip()
-        client_host = request.client.host if request.client else "Unknown"
-        real_ip = forwarded or client_host
-        user_agent = request.headers.get("user-agent", "Unknown")
-        referrer = request.headers.get("referer", "Direct")
-        accept_language = request.headers.get("accept-language", "Unknown")
-
-        if response.background is None:
-            response.background = BackgroundTasks()
-        elif not isinstance(response.background, BackgroundTasks):
-            existing_background = response.background
-            response.background = BackgroundTasks()
-            response.background.add_task(existing_background)
-
-        response.background.add_task(
-            save_visitor_in_background,
-            real_ip,
-            user_agent,
-            referrer,
-            accept_language,
-            request.url.path,
-        )
-
-    return response
 
 rag_engine: Optional[HybridKnowledgeEngine] = None
 
@@ -805,24 +672,3 @@ def list_remediation_audit(
             }
             for row in rows
         ]
-
-@app.get("/api/visitors")
-def list_visitors(_: None = Depends(auth.require_admin)):
-    db = SessionLocal()
-    try:
-        rows = db.query(VisitorLog).order_by(VisitorLog.visited_at.desc()).limit(50).all()
-        return [
-            {
-                "id": row.id,
-                "ip_address": row.ip_address,
-                "location": f"{row.city}, {row.region}, {row.country}",
-                "isp": row.isp,
-                "device": row.browser_os,
-                "referrer": row.referrer,
-                "language": row.accept_language,
-                "visited_at": row.visited_at.isoformat() if row.visited_at else None,
-            }
-            for row in rows
-        ]
-    finally:
-        db.close()
